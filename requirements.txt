@@ -1,0 +1,6 @@
+reachy-mini==1.12.0
+reachy-mini-conversation-app @ git+https://github.com/pollen-robotics/reachy_mini_conversation_app.git@e90192559149d6281d782c1c4aed39bb7d84bdef
+opencv-python==4.13.0.92
+huggingface-hub>=1.17,<2
+onnxruntime==1.27.0
+numpy>=2,<3
