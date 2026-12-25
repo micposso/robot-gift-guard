@@ -131,7 +131,7 @@ class Detector:
                 raise RuntimeError(
                     "Model checksum mismatch. Restore the pinned weights before use."
                 )
-        vocab = {word: i for i, word in enumerate(vocab_file.read_text().splitlines())}
+        vocab = {word: i for i, word in enumerate(vocab_file.read_text(encoding="utf-8").splitlines())}
         self.tokens = {k: tokenize(prompt, vocab) for k, prompt in PROMPTS.items()}
         self.threshold = threshold
         self.session = ort.InferenceSession(

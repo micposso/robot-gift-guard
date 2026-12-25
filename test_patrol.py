@@ -14,10 +14,10 @@ from watch import changed, live, DEFAULT_ZONE, Alarm, Box
 
 
 class Immediate:
-    def submit(self, fn, *args):
+    def submit(self, fn, *args, **kwargs):
         future = Future()
         try:
-            future.set_result(fn(*args))
+            future.set_result(fn(*args, **kwargs))
         except Exception as exc:
             future.set_exception(exc)
         return future
@@ -47,6 +47,57 @@ class PatrolTests(unittest.TestCase):
                 return i / 10
         self.fail("Patrol never reached watch mode")
 
+    def test_alarm_returns_to_patrol_pose_before_checking_frames(self):
+        t = self.calibrate()
+        start = self.mini.goto_target.call_args.kwargs["head"]
+        start_antennas = self.mini.goto_target.call_args.kwargs["antennas"]
+        view = self.patrol.view
+        self.mini.goto_target.reset_mock()
+        self.patrol.alert()
+        for i in range(1, 8):
+            self.assertIsNone(self.step(t + i * .6))
+        poses = [call.kwargs["head"] for call in self.mini.goto_target.call_args_list]
+        self.assertEqual(len(poses), 7)
+        self.assertAlmostEqual(np.ptp([pose[2, 3] for pose in poses]), .009)
+        self.assertGreater(np.ptp([pose[2, 0] for pose in poses]), .1)
+        self.assertGreater(np.ptp([pose[1, 0] for pose in poses]), .05)
+        np.testing.assert_allclose(poses[-1], start)
+        antennas = np.rad2deg([
+            call.kwargs["antennas"] for call in self.mini.goto_target.call_args_list
+        ])
+        np.testing.assert_allclose(antennas[-1], np.rad2deg(start_antennas))
+        np.testing.assert_allclose(antennas[:6:2], [[-10, 10]] * 3)
+        self.assertTrue(np.all(np.abs(antennas[1:6:2]) >= 25))
+        self.assertTrue(np.all(np.abs(antennas) <= 40))
+        self.assertIsNotNone(self.step(t + 5))
+        self.assertEqual(self.patrol.view, view)
+        self.assertEqual(self.patrol.phase, "ARMED")
+
+    def test_rehearsal_returns_to_initial_pose_disarmed(self):
+        initial = np.eye(4)
+        initial[2, 3] = .002
+        self.mini.get_current_head_pose = lambda: initial
+        self.mini.get_present_antenna_joint_positions = lambda: [-.21, .37]
+        self.assertTrue(self.patrol.alert(rehearsal=True))
+        self.assertFalse(self.patrol.alert(rehearsal=True))
+        for i in range(7):
+            self.assertIsNone(self.step(i))
+        self.assertEqual(self.patrol.phase, "DISARMED")
+        self.assertFalse(self.patrol.active)
+        self.assertEqual(self.mini.goto_target.call_count, 7)
+        np.testing.assert_allclose(self.mini.goto_target.call_args.kwargs["head"], initial)
+        np.testing.assert_allclose(
+            self.mini.goto_target.call_args.kwargs["antennas"], [-.21, .37]
+        )
+
+    def test_disarm_stops_remaining_beats(self):
+        t = self.calibrate()
+        self.patrol.alert()
+        self.patrol.disarm()
+        self.mini.goto_target.reset_mock()
+        self.step(t + 1)
+        self.mini.goto_target.assert_not_called()
+
     def test_multiple_sweeps_and_sdk_poses(self):
         client = Mock()
         self.mini = SimpleNamespace(client=client)
@@ -64,6 +115,8 @@ class PatrolTests(unittest.TestCase):
             mat = np.array(req.head).reshape(4, 4)
             yaw = np.rad2deg(np.arctan2(mat[1, 0], mat[0, 0]))
             self.assertAlmostEqual(yaw, [0, 14, 0, -14][i % 4])
+            expected = [(-10, 10), (-30, 14), (-10, 10), (-14, 30)]
+            np.testing.assert_allclose(np.rad2deg(req.antennas), expected[i % 4])
             self.assertIsNone(req.body_yaw)
             self.assertEqual(req.duration, TURN)
 
@@ -90,6 +143,20 @@ class PatrolTests(unittest.TestCase):
         self.step(t + 1, True)
         self.step(t + 11.1, True)
         self.assertEqual(self.patrol.phase, "TURNING")
+
+    def test_long_window_only_holds_for_a_candidate(self):
+        for candidate, checking, delay in [(False, False, 5), (False, True, 10.5),
+                                           (True, False, 33)]:
+            with self.subTest(candidate=candidate, checking=checking):
+                self.patrol = Patrol(self.mini, Immediate(), 14, 30)
+                t = self.calibrate()
+                for elapsed in (0, delay - .1, delay + .1):
+                    self.patrol.inspect(t + elapsed, True, candidate=candidate,
+                                        checking_first=checking)
+                    if elapsed < delay:
+                        self.assertEqual(self.patrol.phase, "ARMED")
+                        self.assertAlmostEqual(self.patrol.turn_due, t + delay)
+                self.assertEqual(self.patrol.phase, "TURNING")
 
     def test_disarm_and_rearm(self):
         self.calibrate()
@@ -142,7 +209,7 @@ class PatrolTests(unittest.TestCase):
         self.assertGreater(changed(shifted, ref, jitter=True).sum(), 500)
 
     def test_preview_suppresses_transit_and_runs_without_model(self):
-        for detector in (None, Mock()):
+        for detector, pan, key in ((None, 14, "a"), (Mock(), 14, "a"), (None, 0, "p")):
             mini = SimpleNamespace(media=Mock(), goto_target=Mock())
 
             def frame():
@@ -165,7 +232,7 @@ class PatrolTests(unittest.TestCase):
                 stack.enter_context(
                     patch(
                         "watch.cv2.waitKey",
-                        side_effect=[ord("a")] + [-1] * 95 + [ord("d"), ord("q")],
+                        side_effect=[ord(key)] + [-1] * 95 + [ord("d"), ord("q")],
                     )
                 )
                 stack.enter_context(
@@ -176,7 +243,7 @@ class PatrolTests(unittest.TestCase):
                 )
                 workers = stack.enter_context(patch("watch.ThreadPoolExecutor"))
                 workers.return_value.__enter__.return_value = Immediate()
-                live(mini, detector, DEFAULT_ZONE)
+                live(mini, detector, DEFAULT_ZONE, pan=pan)
             self.assertGreater(mini.goto_target.call_count, 7)
             mini.media.play_sound.assert_not_called()
             if detector is not None:

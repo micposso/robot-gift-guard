@@ -18,6 +18,17 @@ MATCH = (PERSON, MASK)
 
 
 class TestAssociation(unittest.TestCase):
+    def test_close_up_requires_cropped_body_and_aligned_head(self):
+        person = Box(0, .18, .50, .815)
+        head = Box(.015, .19, .39, .76)
+        mask = Box(.01, .19, .48, .79, .38)
+        scene = dict(person=[person], head=[head], mask=[mask])
+        self.assertEqual(wearer(scene, DEFAULT_ZONE), (person, mask))
+        for change in (dict(person=[Box(0, .18, .50, .77)]),
+                       dict(head=[Box(.015, .19, .20, .76)]),
+                       dict(mask=[Box(.01, .19, .48, .79, .26)])):
+            self.assertIsNone(wearer({**scene, **change}, DEFAULT_ZONE))
+
     def test_positive(self):
         self.assertEqual(wearer(SCENE, DEFAULT_ZONE), MATCH)
 
@@ -92,16 +103,21 @@ class TestAlarms(unittest.TestCase):
             self.assertGreater(samples.max(), 1000)
         calls = []
         speaker = SimpleNamespace(audio=True, play_sound=calls.append)
-        self.assertTrue(play(SimpleNamespace(media=speaker)))
-        self.assertEqual(calls, [str(SOUND)])
+        from watch import VOICE
+        for available in (False, True):
+            with patch("watch.VOICE") as voice:
+                voice.is_file.return_value = available
+                voice.__str__.return_value = str(VOICE)
+                self.assertTrue(play(SimpleNamespace(media=speaker)))
+        self.assertEqual(calls, [str(SOUND), str(VOICE)])
 
     def test_end_to_end_fake_visit(self):
         from concurrent.futures import Future
         from contextlib import ExitStack
 
-        def immediate(fn, image):
+        def immediate(fn, *args, **kwargs):
             task = Future()
-            task.set_result(fn(image))
+            task.set_result(fn(*args, **kwargs))
             return task
 
         for sound in [False, True]:
@@ -131,13 +147,18 @@ class TestAlarms(unittest.TestCase):
                     immediate
                 )
                 output = stack.enter_context(patch("builtins.print"))
+                moves = []
                 live(
-                    SimpleNamespace(media=media),
+                    SimpleNamespace(media=media, get_current_head_pose=lambda: np.eye(4),
+                                    get_present_antenna_joint_positions=lambda: [-.2, .2],
+                                    goto_target=lambda **kwargs: moves.append(kwargs)),
                     SimpleNamespace(detect=lambda _: SCENE),
                     DEFAULT_ZONE,
                     pan=0,
                 )
                 output.assert_called_once()
+                self.assertTrue(moves)
+                self.assertTrue(all(len(move["antennas"]) == 2 for move in moves))
                 self.assertEqual(len(calls), int(sound))
 
     def test_live_disconnect(self):

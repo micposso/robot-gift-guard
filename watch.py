@@ -13,6 +13,7 @@ from grounding import ROOT, Box, Detector, setup
 from patrol import Patrol
 
 SOUND = ROOT / "assets" / "alert.wav"
+VOICE = ROOT / "assets" / "voice-alert.mp3"
 WINDOW = "Reachy Mini | Grinch Watch"
 DEFAULT_ZONE = Box(0.1, 0.50, 0.8, 0.47)
 
@@ -55,7 +56,14 @@ def wearer(detections, zone, movement=None):
                     continue
                 if head.center[1] > person.y + 0.55 * person.h:
                     continue
-                if mask.h > 0.76 * person.h:
+                # A close visitor's torso can fall below the camera frame.
+                close_up = (
+                    person.y + person.h >= 0.97
+                    and head.h >= 0.55
+                    and head.iou(mask) >= 0.60
+                    and mask.score >= 0.34
+                )
+                if mask.h > 0.76 * person.h and not close_up:
                     continue
                 owners.append(person)
             if len(owners) != 1:
@@ -177,15 +185,32 @@ def play(mini):
     try:
         if getattr(mini.media, "audio", None) is None:
             raise RuntimeError("Reachy audio unavailable")
-        mini.media.play_sound(str(SOUND))
+        mini.media.play_sound(str(VOICE if VOICE.is_file() else SOUND))
     except Exception as exc:
         print(f"Audio fault: {exc}", flush=True)
         return False
     return True
 
 
-def live(mini, detector, zone, window=6, pan=14):
+def brightness_table(gamma):
+    return np.rint(255 * (np.arange(256) / 255) ** (1 / gamma)).astype(np.uint8)
+
+
+def low_light_table(frame):
+    # Estimate once per arming so a visitor cannot change the background exposure.
+    sample = frame[::8, ::8]
+    black, white = np.percentile(sample, (1, 99))
+    black = min(black, 24)
+    span = max(40, white - black)
+    levels = np.clip((np.arange(256) - black) / span, 0, 1)
+    return np.rint(255 * levels ** 0.55).astype(np.uint8)
+
+
+def live(mini, detector, zone, window=6, pan=14, gamma=1.0, low_light=False):
     """Capture and controls stay responsive while one model job runs."""
+    table = brightness_table(gamma)
+    diagnostic = ""
+    max_age = min(3, window) if window <= 10 else window / 3
     muted = True
     alarm = Alarm(window)
     previous = job = None
@@ -218,6 +243,10 @@ def live(mini, detector, zone, window=6, pan=14):
                     break
                 continue
             frame = cv2.resize(previous, (640, 480))
+            if low_light and not patrol.active:
+                table = low_light_table(frame)
+            if low_light or gamma != 1:
+                frame = cv2.LUT(frame, table)
             small = cv2.GaussianBlur(frame, (7, 7), 0)
             if fresh:
                 background = patrol.background(now, small)
@@ -236,11 +265,17 @@ def live(mini, detector, zone, window=6, pan=14):
                                 epoch += 1
                             alarm.clear(now, patrol.view)
                             status = "Clear"
-                        patrol.inspect(now, motion)
+                        patrol.inspect(
+                            now, motion,
+                            candidate=alarm.fired is None and any(hit for _, hit in alarm.history),
+                            checking_first=job is not None and not alarm.history
+                            and pending[0] == patrol.generation and pending[1] == epoch,
+                        )
                         if patrol.phase != "ARMED":
                             # Discard observations from this angle, but keep the alert cooldown.
                             alarm.history.clear()
                             alarm.last = alarm.clear_since = None
+                            diagnostic = ""
                             status = ""
                         elif (
                             motion
@@ -248,7 +283,8 @@ def live(mini, detector, zone, window=6, pan=14):
                             and job is None
                             and alarm.fired is None
                         ):
-                            job = pool.submit(detector.detect, previous)
+                            image = cv2.LUT(previous, table) if low_light or gamma != 1 else previous
+                            job = pool.submit(detector.detect, image)
                             pending = patrol.generation, epoch, now, move
             if fresh and job is not None and job.done():
                 results = job.result()
@@ -260,16 +296,23 @@ def live(mini, detector, zone, window=6, pan=14):
                     and patrol.phase == "ARMED"
                 ):
                     annotate(frame, results)
-                    if now - captured > min(3, window):
-                        status = "Stale result - alert skipped"
-                        print(status, flush=True)
-                    elif alarm.observe(
-                        captured, wearer(results, zone, movement), patrol.view
-                    ):
+                    counts = " ".join(f"{k}={len(v)}" for k, v in results.items())
+                    if not results["mask"]:
+                        counts = "mask=0 (person/head skipped)"
+                    match = wearer(results, zone, movement)
+                    stale = now - captured > max_age
+                    outcome = "stale" if stale else ("match" if match else "no match")
+                    diagnostic = f"{now - captured:.1f}s {counts} {outcome}"
+                    if stale or window > 10:
+                        print(diagnostic, flush=True)
+                    if not stale and alarm.observe(captured, match, patrol.view):
                         print("Possible Grinch near presents!", flush=True)
+                        patrol.alert()
                         if not muted:
                             audio_fault = not play(mini)
-            if patrol.phase == "ARMED" and alarm.fired is not None:
+            if patrol.phase == "ALERT":
+                status = "GRINCH ALERT!"
+            elif patrol.phase == "ARMED" and alarm.fired is not None:
                 status = f"GRINCH ALERT - waiting for clear {alarm.alert_view} view"
             x, y, r, b = zone.pixels(frame)
             cv2.rectangle(frame, (x, y), (r, b), (250, 187, 55), 2)
@@ -284,6 +327,20 @@ def live(mini, detector, zone, window=6, pan=14):
             if patrol.calibrating:
                 status = f"Learning views ({len(patrol.backgrounds)}/{3 if pan else 1}) - keep scene clear"
             lines = [f"{patrol.phase}  {patrol.view.upper()}  {mode}", keys, status]
+            if not pan:
+                lines.append("Scanning OFF - press P to arm 14 degree patrol")
+            elif patrol.phase == "ARMED":
+                lines.append(f"Next turn in {max(0, patrol.turn_due - now):.1f}s")
+            elif patrol.phase == "DISARMED":
+                lines.append(f"Patrol ready - {pan:g} degrees each side")
+            if patrol.phase == "DISARMED":
+                lines.append("R test alarm movement" + (" (M toggles voice)" if detector else ""))
+            elif patrol.phase == "REHEARSAL":
+                lines[2] = "Testing alarm movement - D stops"
+            if low_light:
+                lines[0] += "  LOW LIGHT"
+            if detector is not None:
+                lines.append(diagnostic or ("Checking..." if job else ""))
             if audio_fault:
                 lines.append("Audio fault - see console")
             for i, line in enumerate(lines):
@@ -311,12 +368,20 @@ def live(mini, detector, zone, window=6, pan=14):
                 key in (27, ord("q"))
                 or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1
             ):
+                patrol.disarm()
                 break
             if key == ord("m") and detector is not None:
                 muted = not muted
+            if key == ord("r") and patrol.alert(rehearsal=True):
+                if not muted:
+                    audio_fault = not play(mini)
             if key == ord("t") and not patrol.active and detector is not None:
                 audio_fault = not play(mini)
+            if key == ord("p") and not pan and patrol.phase in ("DISARMED", "ARMED"):
+                pan = patrol.angle = 14
+                key = ord("a")
             if key in (ord("a"), ord("d")):
+                diagnostic = ""
                 alarm, status = Alarm(window), ""
                 if key == ord("a"):
                     patrol.arm(monotonic())
@@ -353,13 +418,13 @@ def main():
         "--window",
         type=float,
         default=6,
-        help="seconds to collect 3 of 5 distinct detections",
+        help="seconds to collect 3 of 5 detections. Above 10, accept results up to one third of the window old",
     )
     live_cmd.add_argument(
         "--pan",
         type=float,
         default=14,
-        help="degrees to each side, 0 for a fixed view (max 18)",
+        help="patrol degrees per side, 0 disables scanning but keeps alarm motion (max 18)",
     )
     live_cmd.add_argument(
         "--motion-only",
@@ -371,6 +436,9 @@ def main():
         cmd.add_argument(
             "--threshold", type=float, default=0.23, help="mask word score, default .23"
         )
+    lighting = live_cmd.add_mutually_exclusive_group()
+    lighting.add_argument("--gamma", type=float, default=1, help="1 unchanged, 2 brightens shadows")
+    lighting.add_argument("--low-light", action="store_true", help="stretch dark camera levels and lock them on arm")
     args = parser.parse_args()
     if args.mode in {"setup", "check"}:
         if args.mode == "setup":
@@ -392,8 +460,10 @@ def main():
     if args.mode == "evaluate":
         evaluate(args.folder, args.threshold)
         return
-    if not 1 <= args.window <= 10:
-        parser.error("Choose a window of 1 to 10 seconds")
+    if not 1 <= args.gamma <= 3:
+        parser.error("Choose gamma from 1 to 3")
+    if not 1 <= args.window <= 30:
+        parser.error("Choose a window of 1 to 30 seconds")
     x, y, w, h = args.zone
     if not (0 <= x < x + w <= 1 and 0 <= y < y + h <= 1 and w >= 0.05 and h >= 0.05):
         parser.error(
@@ -407,7 +477,7 @@ def main():
     options = dict(connection_mode="network", host=args.host) if args.host else {}
     try:
         with ReachyMini(**options) as mini:
-            live(mini, detector, Box(x, y, w, h), args.window, args.pan)
+            live(mini, detector, Box(x, y, w, h), args.window, args.pan, args.gamma, args.low_light)
     finally:
         cv2.destroyAllWindows()
 
